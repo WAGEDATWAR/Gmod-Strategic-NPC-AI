@@ -7,7 +7,7 @@ Current milestone: **M1 — Feasibility spike and foundations**, with a suppress
 - [x] Scaffold project docs
 - [x] Q1–Q15 answered and recorded (D-008 … D-023)
 - [x] Prototype addon: suppress-and-flank slice (`lua/`), 20 pure-Lua tests, luacheck, CI
-- [ ] Gabe: review proposed D-024 … D-029
+- [x] Gabe: review proposed D-024 … D-029 (all approved)
 - [ ] Confirm or correct every **[GUESS]** in the design
 
 ## Next (M1 spike, in-game)

@@ -216,7 +216,7 @@ Six traits 0..1000, seeded at spawn from a faction/class archetype plus jitter: 
 
 ### 6.2 Appraisal and affect
 
-Slimmed from *Contact*'s six to **four** values for v1: `fear`, `anger`, `focus`, `stress` (elation/despair folded into morale). [GUESS; Q10] Each moves toward an appraisal target with a composure-shaped time constant. Appraisal turns stimuli into affect deltas scaled by temperament, cover quality, isolation and leader state.
+Slimmed from *Contact*'s six to **four** values for v1: `fear`, `anger`, `focus`, `stress` (elation/despair folded into morale). [D-017: re-evaluate after v1] Each moves toward an appraisal target with a composure-shaped time constant. Appraisal turns stimuli into affect deltas scaled by temperament, cover quality, isolation and leader state.
 
 ### 6.3 Coping styles
 
@@ -248,7 +248,7 @@ Style changes on thresholds with hysteresis, only at decision points. Each style
 | `regroup` / `rally` | move to leader / anchor | rally only by a leader above pinned |
 | `call_out(contact)` | bark + share contact | cheap, very visible |
 | `hunker` | crouch in place, minimal firing | coping branch, not a toggle [CONTACT D-023] |
-| `flee(bearing)` / `surrender` | run from threat / drop weapon (rebels/citizens only?) [Q11] | broken / routed |
+| `flee(bearing)` / `surrender` | run from threat / drop weapon, rebels/citizens only, Combine never [D-018] | broken / routed |
 
 Candidates come from four sources [CONTACT §6]: squad orders/role, doctrine (class profile), belief, affect/coping.
 
@@ -279,7 +279,7 @@ switch only if best > current + INTERRUPT_MARGIN, or current finished / failed /
 | `SAFE` | no threat known | stock idle/patrol, LOD Idle |
 | `AWARE` | heard something / low-confidence contact | weapons up, slower moves, search plays |
 | `COMBAT` | confirmed contact | full mind, cover-to-cover movement |
-| `STEALTH` | ambush / hunting | no barks, crouch-move, hold fire until trigger [Q9] |
+| `STEALTH` | ambush / hunting | no barks, crouch-move, hold fire until trigger |
 
 ROE per squad: `hold_fire`, `return_fire`, `fire_at_will`. Posture transitions are event driven with hysteresis (e.g. COMBAT → AWARE after 20 s silence [GUESS]).
 
@@ -357,7 +357,23 @@ profile = {
 }
 ```
 
-Skills feed considerations and the actuator (proficiency), and a global `etai_difficulty` scales them.
+Skills feed considerations and the actuator (proficiency).
+
+### 9.1 Difficulty: smarter but fair [D-016]
+
+`etai_difficulty` scales more than aim. Above all it sets how likely an NPC is to **telegraph** itself, so the player can read and counter the AI:
+
+| Lever | Lower difficulty | Higher difficulty |
+|---|---|---|
+| Telegraph chance (bark before flank/grenade/assault, visible repositioning, brief hesitation before peeking) | almost always | sometimes |
+| Telegraph lead time | long | short |
+| Reaction time to new contacts | slower | faster |
+| Accuracy / aim speed (Arma-style skills) | lower | higher |
+| Detection speed (sight charge rate) | slower | faster |
+| Squad play ambition (flank / assault frequency) | conservative | aggressive |
+| Comms latency and order compliance | slower, sloppier | tighter |
+
+Telegraphing never drops to zero: even at max, flanks and grenades get *some* tell, so the AI stays fair. [GUESS on the curves]
 
 ---
 
@@ -396,22 +412,33 @@ Not built in v1, but every layer below leaves room for it (§10A.5).
 
 Each side **paints influence** onto the mod's representation of the map wherever its NPCs are, freely, as they move: no tiles in the rule, in the spirit of *Contact*'s D-003.
 
-- **Representation.** Influence lives on **samples**: navmesh areas and node-graph ground nodes (§10.1), which already follow the playable space, densified with extra samples in large nav areas. Each NPC splats influence onto samples within a radius (falloff by distance, blocked by walls via the node links rather than traces, to stay cheap). [GUESS on node samples vs. a fine hidden grid, Q13]
-- **Value.** Per sample, per side: `strength` on a **linear scale** `0..MAX`. An NPC standing there pushes strength toward `MAX`; armed, healthy, steady NPCs paint more than broken or wounded ones. [GUESS on weights]
-- **Staleness.** When nobody refreshes a sample, its strength **decays linearly** toward a floor just above 0, so "we held this a while ago" stays visible, dimmer, until another side clears it. Staleness is the honest signal: it's how old the information is, not a fake certainty. [GUESS on decay rate; whether it ever drops to exactly 0, Q14]
-- **Clearing.** When a side's influence reaches a sample held by an opposing side, they **contest** it. Each update, each side's strength there is reduced by the other's strength × a clearing rate, so fresh, strong influence clears weak, stale influence fast, and two equal fresh forces grind. [GUESS on the formula]
-- **Conflict heat.** Each sample also tracks `heat` (how much clearing / combat happened there recently, i.e. **intensity**) and `contestedFor` (seconds it has been contested, i.e. **duration**). Combat stimuli (cracks, hits, deaths) add heat directly. This is "where the fighting actually is and how long and hard".
+- **Representation: painted freely** [D-021]. Influence is a continuous field, not cells or nodes. Each NPC lays down **brush strokes** as it moves: a stroke is `{side, pos, radius, strength, time}` with a soft falloff, and consecutive strokes along a path form a continuous trail. Overlapping strokes of the same side are coalesced (merged into the stronger, fresher one) so the stroke count stays bounded. Strokes are clipped to the **navmesh**: influence only exists on walkable ground and doesn't bleed through walls into areas the navmesh doesn't connect. A spatial hash over strokes answers "what's the influence here?" at any point. [GUESS on the stroke/coalescing scheme]
+- **Value.** At any point, per side: `strength` on a **linear scale** `0..MAX`. An NPC standing there pushes strength toward `MAX`; armed, healthy, steady NPCs paint more than broken or wounded ones. [GUESS on weights]
+- **Staleness.** When nobody refreshes a sample, its strength **decays linearly** toward a floor just above 0 and **holds at the floor until cleared** [D-022], so "we held this a while ago" stays visible, dimmer, until another side clears it. Staleness is the honest signal: it's how old the information is, not a fake certainty. [GUESS on decay rate]
+- **Clearing.** When a side's stroke overlaps an opposing side's influence, they **contest** it. Each update, each side's overlapping strength there is reduced by the other's strength × a clearing rate, so fresh, strong influence clears weak, stale influence fast, and two equal fresh forces grind. [GUESS on the formula]
+- **Conflict heat.** A separate heat field (same stroke scheme) tracks `heat` (how much clearing / combat happened there recently, i.e. **intensity**) and `contestedFor` (seconds it has been contested, i.e. **duration**). Combat stimuli (cracks, hits, deaths) add heat directly. This is "where the fighting actually is and how long and hard".
 
 ### 10A.2 Visualisation
 
-- Client overlay (admin / ConVar gated, plus an optional player-facing "command map" later): a top-down map built from node positions, each side a colour. **Brightest colour = MAX strength**, fading linearly to **muted and translucent** at the floor. Heat shown as a separate hatch or pulse layer.
+- **Navmesh-based map** [D-021]: the client draws a top-down map of the level from navmesh area polygons (sent once per map, cached client-side). Influence is rendered over it by sampling the field at a fine spacing across each area and drawing soft, blended blobs, so it reads as freely painted rather than as tinted tiles. Each side a colour. **Brightest colour = MAX strength**, fading linearly to **muted and translucent** at the floor. Heat shown as a separate hatch or pulse layer.
+- Views: true field (admin debug), or **one side's believed picture** from its director's ledger (§10A.3), which is what that side actually knows.
 - Optionally projected into the world as ground decals near the viewer.
 - Sent as compressed deltas at ~1 Hz, only to clients who opted in. [GUESS]
 
 ### 10A.3 Army director (one per active side)
 
 The top of the chain *Contact* describes (§10, D-025): **army director → squad leaders → members**.
-- Runs at ~0.2 Hz. Reads only **its own side's knowledge**: its influence, heat, and squad reports (contacts, casualties, morale band). It does not read the enemy's influence directly; it infers it from contacts, keeping the "belief, not truth" pillar. [GUESS, Q15]
+- Runs at ~0.2 Hz. Never reads the true influence map or enemy positions. It decides from its **knowledge ledger** [D-023], fed only by what its troops see and relay back:
+
+| Ledger section | Contents | Fed by |
+|---|---|---|
+| Own picture | own influence, own squads' positions, strength, morale band, ammo/casualties, current intent | squad reports each director tick |
+| Observed enemy influence | a believed enemy influence field, painted from reported sightings, decaying with staleness like the real one | contact reports relayed by squads |
+| Enemy units | estimated enemy squads/units: position, estimated size and type (e.g. "4 Combine, 1 shotgunner"), heading, last seen, confidence; merged when reports likely describe the same group | contacts clustered by position/time/type |
+| Conflict | believed heat and contested duration per area | reported engagements, casualties, calls for support |
+| Events | losses, breaks, ground lost/taken, failed orders | squad reports |
+
+- Reports travel **up** the chain with the same latency and loss rules as orders travel down (§7.3): a squad whose leader is dead or broken reports late, garbled, or not at all, so the director can be blind to a collapsing sector. Entries age and lose confidence; an enemy unit unseen for long becomes a "last known" ghost.
 - Issues **intents** to squads: *reinforce* a hot area, *hold* a sector, *probe* stale or unknown ground, *retake* lost ground, *withdraw* a broken squad, *consolidate*.
 - Scores intents with the same utility machinery as plays; respects squad morale (won't send a pinned squad to reinforce).
 - Orders travel down the chain with latency and can be delayed or refused, exactly as squad orders do (§7.3).
@@ -424,7 +451,8 @@ Samples × sides update in the scheduler's `strategy` budget slot, time-sliced (
 
 - `world/` keeps node samples addressable by id so per-sample layers can be added (danger map §10.4 is the same shape: build it as a generic **sample layer** that influence reuses).
 - Squad orders (§7.3) accept an external `intent` source, not just the squad leader.
-- Squads publish a **report** (position, strength, morale band, contacts) each director tick.
+- Squads publish a **report** (position, strength, morale band, contacts) each director tick, through the same comms path as orders so the ledger (§10A.3) inherits latency and loss.
+- Contact records keep enough type info (class, weapon) for the ledger to estimate enemy unit composition.
 - The scheduler has a reserved `strategy` budget slot (0 ms in v1).
 - Factions are explicit (`side` per NPC), not inferred from class each time.
 
@@ -495,7 +523,7 @@ Localise globals, reuse tables in hot loops, spatial hash instead of `ents.FindI
 
 ## 15. Open questions
 
-Answer by number; "defaults" proceeds with all defaults. Answered questions move to `DECISIONS.md` and are struck here.
+All fifteen answered on 2026-12-01; see `DECISIONS.md`. New questions get the next number.
 
 | # | Question | Default |
 |---|---|---|
@@ -507,13 +535,13 @@ Answer by number; "defaults" proceeds with all defaults. Answered questions move
 | ~~Q6~~ | ~~OK to require a node graph and fall back to stock AI without one?~~ | answered → D-013 |
 | ~~Q7~~ | ~~Addon name / prefix `etai`? Workshop release?~~ | answered → D-014 |
 | ~~Q8~~ | ~~Must it not break HL2 campaign maps, or sandbox only?~~ | answered → D-015 |
-| Q9 | Difficulty philosophy: "smarter but fair" (telegraphed via barks) or "brutal"? | Smarter but fair + difficulty ConVar |
-| Q10 | Four affect values (fear, anger, focus, stress) enough for v1, or the full *Contact* six? | Four |
-| Q11 | Can NPCs surrender (rebels/citizens/metrocops)? What does a surrendered NPC do? | Rebels/citizens only; drop weapon, hands up, stop fighting; Combine never |
-| Q12 | How much of *Contact* should be shared code vs. inspiration only? (Contact is Rust; this is Lua.) | Inspiration only; port the model, not the code |
-| Q13 | Influence map: paint onto node-graph samples (follows map geometry) or a fine hidden grid? | Node samples |
-| Q14 | Does stale influence ever decay to exactly 0, or hold at the floor forever until cleared? | Holds at the floor until cleared |
-| Q15 | Should an army director see enemy influence directly, or only infer it from its own contacts? | Infer only (belief, not truth) |
+| ~~Q9~~ | ~~Difficulty philosophy: "smarter but fair" (telegraphed via barks) or "brutal"?~~ | answered → D-016 |
+| ~~Q10~~ | ~~Four affect values (fear, anger, focus, stress) enough for v1, or the full *Contact* six?~~ | answered → D-017 |
+| ~~Q11~~ | ~~Can NPCs surrender (rebels/citizens/metrocops)? What does a surrendered NPC do?~~ | answered → D-018 |
+| ~~Q12~~ | ~~How much of *Contact* should be shared code vs. inspiration only? (Contact is Rust; this is Lua.)~~ | answered → D-019 |
+| ~~Q13~~ | ~~Influence map: paint onto node-graph samples (follows map geometry) or a fine hidden grid?~~ | answered → D-021 |
+| ~~Q14~~ | ~~Does stale influence ever decay to exactly 0, or hold at the floor forever until cleared?~~ | answered → D-022 |
+| ~~Q15~~ | ~~Should an army director see enemy influence directly, or only infer it from its own contacts?~~ | answered → D-023 |
 
 ## 16. Glossary
 
@@ -528,5 +556,7 @@ Answer by number; "defaults" proceeds with all defaults. Answered questions move
 - **Actuator** — layer that turns decisions into engine NPC commands.
 - **Influence** — a side's presence strength on a map sample; decays linearly with staleness, cleared by opposing influence.
 - **Heat** — recent combat intensity on a sample; with contested duration it marks where conflict is.
-- **Army director** — one per side; reads influence and reports, issues intents to squads.
+- **Army director** — one per side; decides from its knowledge ledger, issues intents to squads.
+- **Knowledge ledger** — a director's record of what its troops have seen and relayed: own picture, observed enemy influence, estimated enemy units, conflict, events.
+- **Stroke** — one soft-edged dab of influence laid down by a moving NPC.
 - **Tier** — LOD fidelity level (Full, Near, Idle, Dormant).

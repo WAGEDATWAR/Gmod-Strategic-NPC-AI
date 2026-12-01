@@ -34,17 +34,17 @@ Staged milestones from design to release. Each milestone has acceptance checks; 
 - **Exit:** 30 Full-tier NPCs ≤ 1.0 ms/tick average, ≤ 3 ms spikes over a 5-minute soak.
 
 ## M6 — Breadth and polish
-- Metrocop and citizen profiles tuned, grenades, ambush and garrison plays, inter-squad support, surrender, difficulty ConVar, user-facing config for budgets and caps.
+- Metrocop and citizen profiles tuned, grenades, ambush and garrison plays, inter-squad support, surrender (rebels/citizens), difficulty ConVar with telegraph scaling, user-facing config for budgets and caps.
 - **Exit:** a 30-NPC sandbox battle on a large map stays within budget with user-tuned settings.
 
 ## M7 — Release
 - Workshop release TBD (D-014). Packaging, settings menu, docs, compatibility notes.
 
 ## M8 — Strategic layer: influence map and army director
-- Per-side influence painted onto node samples as NPCs move, linear strength scale, linear staleness decay to a visible floor, strength-based clearing of opposing influence.
+- Per-side influence painted freely as brush strokes clipped to the navmesh as NPCs move, linear strength scale, linear staleness decay to a visible floor, strength-based clearing of opposing influence.
 - Conflict heat (intensity) and contested duration per sample.
-- Client overlay: brightest colour at max strength, muted and translucent at the floor.
-- One army director per side reading influence, heat and squad reports; issues intents (reinforce, hold, probe, retake, withdraw) down a multi-hop chain.
+- Navmesh-based client map: brightest colour at max strength, muted and translucent at the floor; true view and per-side believed view.
+- One army director per side deciding from a knowledge ledger (own picture, observed enemy influence, estimated enemy units, conflict, events) fed by relayed troop reports; issues intents (reinforce, hold, probe, retake, withdraw) down a multi-hop chain.
 - **Exit:** on a large map, two sides' influence fronts are visible and move with the fighting; a director reinforces the hottest contested sector with an available squad.
 
 

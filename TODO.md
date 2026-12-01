@@ -1,12 +1,12 @@
 # TODO
 
-Current milestone: **M0 — Design and shaping** (see `ROADMAP.md`).
+Current milestone: **M0 — Design and shaping** (all open questions answered; ready to start M1 once PR #1 merges) (see `ROADMAP.md`).
 
 ## Now
 - [x] Draft architecture design (`docs/ARCHITECTURE.md` v0.1)
 - [x] Scaffold project docs
 - [x] Q1–Q8 answered and recorded (D-008 … D-015)
-- [ ] Gabe answers Q9–Q15 (`docs/ARCHITECTURE.md` §15)
+- [x] Q9–Q15 answered and recorded (D-016 … D-023)
 - [ ] Confirm or correct every **[GUESS]** in the design
 
 ## Next (M0 exit → M1)

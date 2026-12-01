@@ -19,3 +19,13 @@ Stubbed features, unfinished work, balancing passes and out-of-scope tasks, each
 | DEF-013 | Behaviour trees for sequencing, if they add something over utility + plays (D-011) | Revisit once a vertical slice exists | After M4 |
 | DEF-014 | Auto-run `nav_generate` or in-game prompt when a map lacks a navmesh | Nice-to-have; v1 just tells admins | M6 |
 | DEF-015 | Workshop release (D-014) | TBD by Gabe | M7 |
+| DEF-016 | Suppressor repositions to find a fire lane when the current spot has none (prototype falls back to stock engagement) | Needs cover + fire-position pairs | M4 |
+| DEF-017 | Use navmesh potential visibility for flank-route exposure instead of traces (D-028) | Unverified data after `nav_generate` | M1 spike, then M5 |
+| DEF-018 | Time-slice flank planning across ticks (one plan can take up to 120 traces + 800 A* expansions in one director tick) | Prototype does it in one go | M5 |
+| DEF-019 | Real crouch-in-place hunker via `SetMovementActivity` / arrival stance (prototype uses `SCHED_TAKE_COVER_FROM_ENEMY`) | Needs actuator stance work | M3 |
+| DEF-020 | Citizen bark voice matching (male/female/medic models); prototype uses male01 lines only | Cosmetic | M6 |
+| DEF-021 | Flankers hold crouched during the telegraph lead instead of stock engaging; skip re-flanking when the flanker is already on the flank | Polish of the play | M4 |
+| DEF-022 | Per-subsystem budgets `{senses, mind, squad, world, actuator, strategy}`; prototype scheduler has one global budget | Needs perf numbers | M5 |
+| DEF-023 | Respect map-authored engine squads; merge and split squads as fights move (D-025) | Prototype overwrites squads | M4 |
+| DEF-024 | Thought inspector UI; prototype has a `debugoverlay` overlay, `etai_status` and `etai_log` only | UI work | M2 |
+| DEF-025 | Wire `etai_seed` into play tie-breaks and telegraph rolls (prototype uses `math.random`) | Repro tooling | M2 |

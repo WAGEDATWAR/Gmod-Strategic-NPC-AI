@@ -2,11 +2,12 @@
 
 Staged milestones from design to release. Each milestone has acceptance checks; a milestone is done when they pass in-game on at least gm_construct and one larger sandbox map with a node graph and navmesh. Order may change after the M1 spike results.
 
-## M0 — Design and shaping *(current)*
+## M0 — Design and shaping *(done)*
 - Architecture doc, scaffold docs, open questions answered, guesses confirmed.
 - **Exit:** Q1–Q15 answered and recorded in `DECISIONS.md`.
 
-## M1 — Feasibility spike and foundations
+## M1 — Feasibility spike and foundations *(current)*
+- **Prototype slice landed (D-024):** a thin version of the M1–M3 foundations plus the M4 `suppress_and_flank` play, written but not yet run in GMod (`docs/PROTOTYPE.md`). The spike verifies its [VERIFY] list first.
 - Verify engine levers (SetSchedule, SetLastPosition, override frequency, bullseye suppression).
 - Node graph parser; navmesh analysis (hiding spots, visibility) and node ↔ nav-area mapping; missing-data detection; addon skeleton; registry; central scheduler with budgets; ConVars; perf meter.
 - Pure-Lua test shim + CI.
@@ -27,6 +28,7 @@ Staged milestones from design to release. Each milestone has acceptance checks; 
 - Squad formation, posture (SAFE/AWARE/COMBAT/STEALTH), ROE, director, plays (hold, suppress_and_flank, bounding_overwatch, fallback, regroup, search_and_clear).
 - Morale bands, propagation, breaking, rally; one-hop orders with compliance; barks.
 - Flank routes, danger map.
+- The prototype's `suppress_and_flank` is the starting point; M4 replaces its thin belief, mind and cover with the M2/M3 versions and adds repositioning for blocked fire lanes (DEF-016).
 - **Exit:** a 4-man Combine squad suppresses and flanks a dug-in player; rebel squads can break and rally.
 
 ## M5 — Performance and LOD

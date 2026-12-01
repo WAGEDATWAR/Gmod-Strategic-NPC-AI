@@ -2,7 +2,7 @@
 
 A Garry's Mod addon that overhauls the tactical intelligence of stock Source NPCs (Combine soldiers, Metrocops, Rebels): soldiers that perceive under uncertainty, use cover deliberately, suppress, flank, fall back, break and rally, coordinated by squad-level plays and explainable through an in-game thought inspector.
 
-**Status:** design phase (M0). No code yet.
+**Status:** M1. A first prototype (squad suppress-and-flank) is written and unit-tested but not yet run in-game; see [`docs/PROTOTYPE.md`](docs/PROTOTYPE.md) for what it does, how to try it, and the engine calls still to verify.
 
 - The design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 - When: [`ROADMAP.md`](ROADMAP.md) · now: [`TODO.md`](TODO.md)

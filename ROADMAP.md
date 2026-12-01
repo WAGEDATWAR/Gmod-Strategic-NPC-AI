@@ -1,15 +1,16 @@
 # Roadmap
 
-Staged milestones from design to release. Each milestone has acceptance checks; a milestone is done when they pass in-game on at least gm_construct and one HL2 map. Order may change after the M1 spike results.
+Staged milestones from design to release. Each milestone has acceptance checks; a milestone is done when they pass in-game on at least gm_construct and one larger sandbox map with a node graph and navmesh. Order may change after the M1 spike results.
 
 ## M0 — Design and shaping *(current)*
 - Architecture doc, scaffold docs, open questions answered, guesses confirmed.
-- **Exit:** Q1–Q12 answered and recorded in `DECISIONS.md`.
+- **Exit:** Q1–Q15 answered and recorded in `DECISIONS.md`.
 
 ## M1 — Feasibility spike and foundations
 - Verify engine levers (SetSchedule, SetLastPosition, override frequency, bullseye suppression).
-- Node graph parser; addon skeleton; registry; central scheduler with budgets; ConVars; perf meter.
+- Node graph parser; navmesh analysis (hiding spots, visibility) and node ↔ nav-area mapping; missing-data detection; addon skeleton; registry; central scheduler with budgets; ConVars; perf meter.
 - Pure-Lua test shim + CI.
+- **Decision point:** write up which parts of the vision stock NPCs can and can't carry (D-008). If too much is lost, plan the replacement-SNPC actuator.
 - **Exit:** a managed Combine soldier can be ordered to a chosen point and the order survives engine re-selection; ETAI idle cost < 0.1 ms/tick with 30 NPCs.
 
 ## M2 — Senses, belief and the thought inspector
@@ -33,11 +34,11 @@ Staged milestones from design to release. Each milestone has acceptance checks; 
 - **Exit:** 30 Full-tier NPCs ≤ 1.0 ms/tick average, ≤ 3 ms spikes over a 5-minute soak.
 
 ## M6 — Breadth and polish
-- Metrocop and citizen profiles tuned, grenades, ambush and garrison plays, inter-squad support, surrender, difficulty ConVar, campaign hands-off audit.
-- **Exit:** HL2 campaign chapter playthrough with no broken scripted sequences.
+- Metrocop and citizen profiles tuned, grenades, ambush and garrison plays, inter-squad support, surrender, difficulty ConVar, user-facing config for budgets and caps.
+- **Exit:** a 30-NPC sandbox battle on a large map stays within budget with user-tuned settings.
 
 ## M7 — Release
-- Workshop packaging, settings menu, docs, compatibility notes.
+- Workshop release TBD (D-014). Packaging, settings menu, docs, compatibility notes.
 
 ## M8 — Strategic layer: influence map and army director
 - Per-side influence painted onto node samples as NPCs move, linear strength scale, linear staleness decay to a visible floor, strength-based clearing of opposing influence.
@@ -49,5 +50,6 @@ Staged milestones from design to release. Each milestone has acceptance checks; 
 
 ## Later (candidates, ordered by `DEFERRALS.md`)
 - More NPC classes (hunters, zombines?), VJ Base/DrGBase adapters.
-- Replacement-SNPC or NextBot actuator for tactics the engine can't express (leaning, true area suppression).
+- Replacement-SNPC actuator if stock NPCs can't carry the full vision (D-008); stock enhancements stay as fallback.
+- Behaviour trees where they add something once a vertical slice exists (D-011).
 - Optional wound/physiology module inspired by *Contact*.

@@ -33,14 +33,15 @@ Adapted from *Contact*'s design pillars to what a Lua addon on top of Source can
 1. Stock Source NPCs (Combine soldiers, Metrocops, Rebels/Citizens first) fight as a coordinated unit: deliberate cover use, suppression, flanking, bounding, falling back, regrouping, breaking and rallying.
 2. Different NPCs in the same situation choose differently because of temperament and state, and the inspector shows why.
 3. Squads pick a **play** (suppress-and-flank, bounding overwatch, fallback...) and assign roles; nearby squads share contacts and can request support.
-4. Fit inside a fixed server CPU budget for 20–40 active combatants. [GUESS, Q3]
+4. Fit inside a fixed server CPU budget for 20–40 active combatants in both singleplayer and multiplayer; budget and NPC caps are user-configurable. [D-010]
 5. Tunable via ConVars and data profiles per class/faction; any class can be switched off.
 
 ### 1.2 Non-goals for v1
 
 - Rewriting animation, weapon handling, low-level movement (engine does these).
-- Non-humanoid NPCs (antlions, zombies, striders, gunships...). [GUESS, Q2]
-- Third-party NPC bases (VJ Base, DrGBase) — explicit opt-out. [GUESS, Q5]
+- Non-humanoid NPCs (antlions, zombies, striders, gunships...). [D-009]
+- Third-party NPC bases (VJ Base, DrGBase) — explicit opt-out. [D-012]
+- HL2 campaign maps. **Sandbox only**; campaign scripting is not supported. [D-015]
 - *Contact*-level physiology: no simulated ballistics, organs or bleeding. GMod's damage model stays; we read damage events. (Deferred as an optional module, see `DEFERRALS.md`.)
 - Bit-exact determinism. *Contact* needs it for replay; GMod can't offer it (engine AI, physics, net). We keep **seeded** personalities and a debug seed for reproducibility "in spirit" only.
 
@@ -95,11 +96,11 @@ Stock HL2 NPCs (`npc_combine_s`, `npc_metropolice`, `npc_citizen`, ...) run AI i
 
 | Option | What it means | Pros | Cons |
 |---|---|---|---|
-| **A. Puppeteer (recommended)** | Keep engine NPCs. A Lua brain decides *what*; issues orders through the levers above. | Works with every map, spawn menu, dupe and campaign. Keeps HL2 animation and voice. Cheapest. | Limited to what schedules express. Engine can override us. True suppressive fire at a point and leaning are hard. |
+| **A. Puppeteer (recommended)** | Keep engine NPCs. A Lua brain decides *what*; issues orders through the levers above. | Works with every sandbox map, spawn menu and dupe. Keeps HL2 animation and voice. Cheapest. | Limited to what schedules express. Engine can override us. True suppressive fire at a point and leaning are hard. |
 | B. Replacement SNPC | Lua scripted NPC (`ai` base, `ENT:SelectSchedule`, custom tasks) swapped in for stock classes. | Full schedule control. | Slow Lua tasks; re-implement a lot; breaks map I/O; hard to feel like HL2. |
 | C. NextBot | Fully custom bot on navmesh. | Total control (closest to *Contact*'s depth). | Rebuild animation, combat, voice. Needs navmesh everywhere. Months before parity. |
 
-**Recommendation: A**, with the brain written against an abstract **actuator** interface (§8) so a B/C actuator can be added per class later without touching the mind. [Q1]
+**Decision: A first** [D-008]. The goal is to enhance stock NPCs. If the full vision can't be reached through stock NPCs, we move to **replacement SNPCs (B)** and keep the stock-NPC enhancements as a fallback. The brain is written against an abstract **actuator** interface (§8) so a B actuator can be added per class without touching the mind. The M1 spike decides how much of the vision A can carry.
 
 ---
 
@@ -132,7 +133,7 @@ All gameplay logic is server-side.
 
 ## 4. Module layout
 
-Prefix `etai` (Enhanced Tactical AI). [GUESS, Q7]
+Prefix `etai` (Enhanced Tactical AI). [D-014]
 
 ```
 lua/
@@ -364,19 +365,22 @@ Skills feed considerations and the actuator (proficiency), and a global `etai_di
 
 ### 10.1 Positions
 
-Engine NPCs path on the **AI node graph** (`maps/graphs/<map>.ain`), not navmesh. Lua has no API for it, but the file can be read (`file.Read(..., "GAME")`) and parsed, as several addons do. [VERIFY format version]
-- Primary: parse node graph; every position we order is snapped near a node.
-- Fallback: navmesh areas if present; else stock schedules only, warn once. [Q6]
+**Both the node graph and a navmesh are required** [D-013]; each does a different job.
+
+- **Node graph** (`maps/graphs/<map>.ain`): engine NPCs path on it, so every position we order is snapped near a ground node. Lua has no API for it, but the file can be read (`file.Read(..., "GAME")`) and parsed, as several addons do. [VERIFY format version]
+- **Navmesh** (`navmesh.*`, `CNavArea`): our tactical analysis surface. Areas give walkable extents, attributes (crouch, jump, avoid), **hiding spots** (`CNavArea:GetHidingSpots`) as cover seeds, area-to-area **potential visibility** (`IsPotentiallyVisible` / `IsCompletelyVisible`) for cheap flank-route exposure and threat-sight checks, and a sampling surface for the influence map (§10A). [VERIFY which visibility data is present after `nav_generate`]
+- Node ↔ nav-area mapping is built once per map and cached: each nav area knows its nearest reachable nodes, so a position chosen on the navmesh becomes an order the engine can path.
+- **Missing either:** ETAI stays off on that map and tells admins once in console/chat, with a hint to run `nav_generate` for the navmesh. Managed NPCs fall back to plain stock AI.
 
 ### 10.2 Cover points
 
-Generated lazily per map, cached to `data/etai/cover/<map>.json`, time-sliced via the scheduler. For each ground node: ring of traces at crouch (~36u) and stand (~64u) height → low / high cover, cover normal(s), paired **fire position** for `peek_fire`. *Contact*'s rule applies in spirit: cover quality depends on **angle to the threat**, not a flag [CONTACT §10.4].
+Generated lazily per map, cached to `data/etai/cover/<map>.json`, time-sliced via the scheduler. Seeds: navmesh hiding spots plus ground nodes. For each seed: ring of traces at crouch (~36u) and stand (~64u) height → low / high cover, cover normal(s), paired **fire position** for `peek_fire`. *Contact*'s rule applies in spirit: cover quality depends on **angle to the threat**, not a flag [CONTACT §10.4].
 
 Runtime scoring: protection vs. believed threat(s) (trace from threat eye), path distance, range band for weapon, reservation by squadmates (with timeout), danger map penalty, squad cohesion.
 
 ### 10.3 Flank routes
 
-A* on the node graph with edge cost inflated where visible from the believed threat position (cached visibility samples). Goal: node with LOS to the threat ≥60° off the squad's main line of fire [GUESS]. Executed as successive `MoveTo` waypoints.
+A* on the navmesh with edge cost inflated for areas potentially visible from the believed threat's area (navmesh visibility data, no traces), then converted to node waypoints. Goal: node with LOS to the threat ≥60° off the squad's main line of fire [GUESS]. Executed as successive `MoveTo` waypoints.
 
 ### 10.4 Danger map
 
@@ -392,7 +396,7 @@ Not built in v1, but every layer below leaves room for it (§10A.5).
 
 Each side **paints influence** onto the mod's representation of the map wherever its NPCs are, freely, as they move: no tiles in the rule, in the spirit of *Contact*'s D-003.
 
-- **Representation.** Influence lives on **samples**: the node-graph ground nodes (§10.1), which already follow the playable space, densified with extra samples in large open areas. Each NPC splats influence onto samples within a radius (falloff by distance, blocked by walls via the node links rather than traces, to stay cheap). [GUESS on node samples vs. a fine hidden grid, Q13]
+- **Representation.** Influence lives on **samples**: navmesh areas and node-graph ground nodes (§10.1), which already follow the playable space, densified with extra samples in large nav areas. Each NPC splats influence onto samples within a radius (falloff by distance, blocked by walls via the node links rather than traces, to stay cheap). [GUESS on node samples vs. a fine hidden grid, Q13]
 - **Value.** Per sample, per side: `strength` on a **linear scale** `0..MAX`. An NPC standing there pushes strength toward `MAX`; armed, healthy, steady NPCs paint more than broken or wounded ones. [GUESS on weights]
 - **Staleness.** When nobody refreshes a sample, its strength **decays linearly** toward a floor just above 0, so "we held this a while ago" stays visible, dimmer, until another side clears it. Staleness is the honest signal: it's how old the information is, not a fake certainty. [GUESS on decay rate; whether it ever drops to exactly 0, Q14]
 - **Clearing.** When a side's influence reaches a sample held by an opposing side, they **contest** it. Each update, each side's strength there is reduced by the other's strength × a clearing rate, so fresh, strong influence clears weak, stale influence fast, and two equal fresh forces grind. [GUESS on the formula]
@@ -473,35 +477,36 @@ Localise globals, reuse tables in hot loops, spatial hash instead of `ents.FindI
 
 ## 13. Integration and compatibility
 
-- Opt-in per class via profiles (v1: `npc_combine_s`, `npc_metropolice`, `npc_citizen`). [Q2]
-- **Hands-off**: scripted sequences, `NPC_STATE_SCRIPT`, player follower squads, dying NPCs, other NPC bases, or anything a hook `ETAI_ShouldManage(npc)` returns false for.
+- Opt-in per class via profiles (v1: `npc_combine_s`, `npc_metropolice`, `npc_citizen`). [D-009]
+- **Sandbox only** [D-015]: campaign maps aren't a target and aren't tested. On known HL2/episode maps (`d1_*`, `d2_*`, `d3_*`, `ep1_*`, `ep2_*`) ETAI warns once and stays off unless `etai_force_enable 1`.
+- **Hands-off** (cheap safety, not a compatibility promise): scripted sequences, `NPC_STATE_SCRIPT`, player follower squads, dying NPCs, other NPC bases, or anything a hook `ETAI_ShouldManage(npc)` returns false for.
 - Mixed fights: managed NPCs fight unmanaged NPCs and players normally.
-- ConVars: `etai_enable`, `etai_classes`, `etai_budget_ms`, `etai_difficulty`, `etai_debug`, `etai_perf`, `etai_seed`.
+- ConVars (all server-admin configurable, including budget and NPC caps [D-010]): `etai_enable`, `etai_max_managed`, `etai_classes`, `etai_budget_ms`, `etai_difficulty`, `etai_debug`, `etai_perf`, `etai_seed`.
 - Public hooks: `ETAI_ShouldManage`, `ETAI_PlayChosen`, `ETAI_ActionChosen`, `ETAI_MoraleBand`.
 
 ## 14. Testing
 
 - **Pure-Lua unit tests** (curves, considerations, arbitration hysteresis, morale bands, contact decay, cover scoring with mocked traces) run outside GMod with a shim; CI on GitHub Actions. [GUESS that you want CI]
 - **Acceptance scenarios** borrowed from *Contact*'s style: e.g. "two NPCs with the same belief and different temperament choose differently and the inspector shows the temperament term"; "a casualty chain breaks at least a third of rebel squads in seeded fights"; "hysteresis prevents more than one switch per MIN_DWELL unless interrupted".
-- **In-game scenario spawner**: repeatable fights on `gm_construct`, `gm_flatgrass`, and an HL2 map with a rich node graph.
+- **In-game scenario spawner**: repeatable fights on `gm_construct`, `gm_flatgrass`, and a larger sandbox map (e.g. `gm_bigcity`) with node graph + navmesh.
 - **Perf soak**: 40 NPCs, 5 minutes, report ETAI ms/tick.
 
 ---
 
 ## 15. Open questions
 
-Answer by number; "defaults" proceeds with all defaults.
+Answer by number; "defaults" proceeds with all defaults. Answered questions move to `DECISIONS.md` and are struck here.
 
 | # | Question | Default |
 |---|---|---|
-| Q1 | Puppeteer stock NPCs (A), replacement SNPCs (B), or NextBots (C)? | **A**, with actuator interface for B later |
-| Q2 | Which NPC classes in v1? | Combine soldiers, Metrocops, Rebels/Citizens |
-| Q3 | Singleplayer sandbox, MP servers, or both? How many smart NPCs at once? | Both; 30 Full-tier within 1 ms/tick |
-| Q4 | Utility arbitration (*Contact*-style) + squad plays OK, or do you want behaviour trees somewhere? | Utility + plays |
-| Q5 | VJ Base / DrGBase NPCs: skip or support later? | Skip v1 |
-| Q6 | OK to require a node graph and fall back to stock AI without one? | Yes |
-| Q7 | Addon name / prefix `etai`? Workshop release? | `etai`; Workshop after v1 |
-| Q8 | Must it not break HL2 campaign maps, or sandbox only? | Must not break campaigns |
+| ~~Q1~~ | ~~Puppeteer stock NPCs (A), replacement SNPCs (B), or NextBots (C)?~~ | answered → D-008 |
+| ~~Q2~~ | ~~Which NPC classes in v1?~~ | answered → D-009 |
+| ~~Q3~~ | ~~Singleplayer sandbox, MP servers, or both? How many smart NPCs at once?~~ | answered → D-010 |
+| ~~Q4~~ | ~~Utility arbitration (*Contact*-style) + squad plays OK, or do you want behaviour trees somewhere?~~ | answered → D-011 |
+| ~~Q5~~ | ~~VJ Base / DrGBase NPCs: skip or support later?~~ | answered → D-012 |
+| ~~Q6~~ | ~~OK to require a node graph and fall back to stock AI without one?~~ | answered → D-013 |
+| ~~Q7~~ | ~~Addon name / prefix `etai`? Workshop release?~~ | answered → D-014 |
+| ~~Q8~~ | ~~Must it not break HL2 campaign maps, or sandbox only?~~ | answered → D-015 |
 | Q9 | Difficulty philosophy: "smarter but fair" (telegraphed via barks) or "brutal"? | Smarter but fair + difficulty ConVar |
 | Q10 | Four affect values (fear, anger, focus, stress) enough for v1, or the full *Contact* six? | Four |
 | Q11 | Can NPCs surrender (rebels/citizens/metrocops)? What does a surrendered NPC do? | Rebels/citizens only; drop weapon, hands up, stop fighting; Combine never |

@@ -1,0 +1,478 @@
+# Enhanced Tactical Combat AI — Architecture Design v0.1
+
+**Status:** first design pass, pre-code (2026-12-01). Nothing here is built yet.
+**Companion docs:** `ROADMAP.md` (when), `TODO.md` (now), `DECISIONS.md` (locked choices), `DEFERRALS.md` (parked work), `SUGGESTIONS.md` (ideas).
+**Precedence:** `DECISIONS.md` > this document > `ROADMAP.md`.
+
+Markers used throughout:
+
+- **[GUESS]** an assumption not yet confirmed by Gabe or measured. Each one gets confirmed (→ `DECISIONS.md`) or corrected.
+- **[VERIFY]** a claim about Garry's Mod / Source engine behaviour to test in-game before code depends on it.
+- **[Q#]** an open question; full list in [§15](#15-open-questions).
+- **[CONTACT §x]** an idea taken from Gabe's *Contact* combat engine (blueprint / `docs/MIND-MODEL.md` / `docs/SIMULATION-LOD.md` / `docs/OBSERVABILITY.md`).
+- **[ARMA]** an idea taken from Arma 3's AI or its AI mods (LAMBS Danger, VCOM AI).
+
+---
+
+## 0. Pillars
+
+Adapted from *Contact*'s design pillars to what a Lua addon on top of Source can actually do.
+
+1. **The individual decides; the squad coordinates.** Squad tactics are *biases and roles* on individual decisions, never a puppet string that bypasses them. [CONTACT D-012]
+2. **Decide from belief, not truth.** The brain never reads an enemy's true position. It reads what this NPC (and, through comms, its squad) has perceived and remembers, with age and confidence. [CONTACT §8.4, pillar 3]
+3. **Suppression and morale do most of the work.** Fights are won by making the other side unable to continue: pinned, falling back, broken. Hits still kill. [CONTACT pillar 4, D-008]
+4. **Every decision is explainable.** Each choice records its candidates, their considerations and a reason code, and a debug inspector shows it. [CONTACT D-015, OBSERVABILITY]
+5. **Budgeted work.** All AI work runs under a per-tick CPU budget with deterministic deferral; going over budget delays thought, it never stalls the server. [CONTACT principle 10, SIMULATION-LOD §5]
+6. **Let the engine do the body.** Animation, weapon handling, local pathing and voice stay with the stock C++ NPC. We decide *what*, the engine does *how* (§2).
+7. **Drop-in and hands-off.** Works on existing maps and existing NPCs, and never fights scripted sequences or other NPC bases.
+
+## 1. Goals, non-goals, inspirations
+
+### 1.1 Goals
+
+1. Stock Source NPCs (Combine soldiers, Metrocops, Rebels/Citizens first) fight as a coordinated unit: deliberate cover use, suppression, flanking, bounding, falling back, regrouping, breaking and rallying.
+2. Different NPCs in the same situation choose differently because of temperament and state, and the inspector shows why.
+3. Squads pick a **play** (suppress-and-flank, bounding overwatch, fallback...) and assign roles; nearby squads share contacts and can request support.
+4. Fit inside a fixed server CPU budget for 20–40 active combatants. [GUESS, Q3]
+5. Tunable via ConVars and data profiles per class/faction; any class can be switched off.
+
+### 1.2 Non-goals for v1
+
+- Rewriting animation, weapon handling, low-level movement (engine does these).
+- Non-humanoid NPCs (antlions, zombies, striders, gunships...). [GUESS, Q2]
+- Third-party NPC bases (VJ Base, DrGBase) — explicit opt-out. [GUESS, Q5]
+- *Contact*-level physiology: no simulated ballistics, organs or bleeding. GMod's damage model stays; we read damage events. (Deferred as an optional module, see `DEFERRALS.md`.)
+- Bit-exact determinism. *Contact* needs it for replay; GMod can't offer it (engine AI, physics, net). We keep **seeded** personalities and a debug seed for reproducibility "in spirit" only.
+
+### 1.3 What we borrow, and from where
+
+| Idea | Source | Where it lands here |
+|---|---|---|
+| Perceive → appraise → affect → cope → candidates → arbitrate → act loop | CONTACT MIND-MODEL §1 | §6 Agent mind |
+| Six temperament traits (boldness, composure, discipline, caution, sociability, aggression), seeded per soldier | CONTACT MIND-MODEL §2 | §6.1 |
+| Coping styles (steady, brace, vent, freeze, withdraw, bold) as weight profiles | CONTACT MIND-MODEL §5 | §6.3 |
+| Arbitration with hysteresis + `INTERRUPT_MARGIN` + per-role decision budget | CONTACT MIND-MODEL §8 | §6.5 |
+| Morale bands steady → shaken → suppressed → pinned → broken → routed, propagation via mates, leader ×2, rally | CONTACT MIND-MODEL §9–10 | §7.4 |
+| Accumulating detection with charge/decay, contacts with age + confidence | CONTACT §8.2, ARMA `knowsAbout` | §5.2 |
+| Orders down a chain with latency, fidelity loss, compliance/delay/refusal | CONTACT §10, D-025 | §7.3 (lite) |
+| Fidelity tiers Full/Near/Idle/Dormant; promote instantly on stimulus, demote after hysteresis | CONTACT SIMULATION-LOD §3 | §11.3 |
+| Per-subsystem budgets with ordered deferral | CONTACT SIMULATION-LOD §5 | §11.2 |
+| Reason codes, candidate-set log, thought inspector, timeline | CONTACT OBSERVABILITY | §12 |
+| Group behaviour modes CARELESS / SAFE / AWARE / COMBAT / STEALTH | ARMA | §7.1 squad posture |
+| Combat modes (hold fire / return fire / fire at will) | ARMA | §7.1 rules of engagement |
+| Skill sub-values (aiming accuracy, aiming speed, spot distance, courage, commanding, reload speed) per unit | ARMA | §9 class profiles |
+| Suppression lowers accuracy and drives taking cover; courage gates fleeing | ARMA (A3 suppression), LAMBS | §5.3, §7.4 |
+| Group reveals contacts to members over radio; nearby groups share and reinforce | ARMA, VCOM AI | §5.4, §7.5 |
+| Danger events (fired upon, bullet close, explosion, ally killed, can't fire) driving reactions | LAMBS `danger.fsm` | §5.1 stimuli |
+| Group tactics: assault, suppress, flank, garrison/hide, building clearing | LAMBS, VCOM | §7.2 plays |
+| Barks as the cheapest way to sell intelligence | F.E.A.R. squad callouts | §7.6 |
+
+What we **don't** borrow from Arma: rigid formations and waypoint-scripted missions as the main driver; the AI's "laser accuracy at range" (we keep accuracy tied to suppression and awareness).
+
+---
+
+## 2. The core constraint: engine NPCs are C++
+
+Stock HL2 NPCs (`npc_combine_s`, `npc_metropolice`, `npc_citizen`, ...) run AI in C++: `SelectSchedule()` → schedule → tasks, interrupted by *conditions*. Lua **cannot replace** `SelectSchedule` or add tasks on these classes. What Lua can do from outside: [VERIFY each in the current GMod build]
+
+| Lever | API | Use |
+|---|---|---|
+| Force a schedule | `NPC:SetSchedule(SCHED_*)` | Built-in behaviours: take cover, reload, shoot, run... |
+| Move to a point | `NPC:SetLastPosition(pos)` + `SCHED_FORCED_GO_RUN` / `SCHED_FORCED_GO` | Our own cover/flank positions |
+| Pathing | `NPC:NavSetGoalPos`, `NPC:NavSetGoalTarget` | Alternative move order |
+| Targeting | `NPC:SetEnemy`, `NPC:UpdateEnemyMemory`, `NPC:IgnoreEnemyUntil`, `NPC:MarkEnemyAsEluded`, `NPC:GetKnownEnemies` | Focus fire, push our belief into engine memory |
+| Conditions | `NPC:SetCondition`, `NPC:ClearCondition`, `NPC:HasCondition` | Nudge the engine's own schedule picker |
+| State | `NPC:SetNPCState`, `NPC:GetCurrentSchedule`, `NPC:IsCurrentSchedule` | Read / override |
+| Movement style | `NPC:SetMovementActivity`, `NPC:SetArrivalActivity` | Crouch-walk, sprint, arrive crouched |
+| Accuracy | `NPC:SetCurrentWeaponProficiency` | Suppression / fear / focus → aim quality |
+| Squad | `Fire("SetSquad", name)`, `NPC:GetSquad` | Engine squad slots (attack tokens) |
+| Speech | `NPC:PlaySentence`, `EmitSound` | Barks |
+| Events | hooks `EntityTakeDamage`, `ScaleNPCDamage`, `OnNPCKilled`, `EntityFireBullets`, `EntityEmitSound`, `OnEntityCreated`, `EntityRemoved` | Stimuli |
+
+**Known problem:** the engine re-runs `SelectSchedule` when a schedule ends or a condition interrupts it, so our order can be overwritten within a tick or two. [VERIFY per class] The actuator re-asserts orders (§8.2).
+
+### 2.1 Three ways to take control
+
+| Option | What it means | Pros | Cons |
+|---|---|---|---|
+| **A. Puppeteer (recommended)** | Keep engine NPCs. A Lua brain decides *what*; issues orders through the levers above. | Works with every map, spawn menu, dupe and campaign. Keeps HL2 animation and voice. Cheapest. | Limited to what schedules express. Engine can override us. True suppressive fire at a point and leaning are hard. |
+| B. Replacement SNPC | Lua scripted NPC (`ai` base, `ENT:SelectSchedule`, custom tasks) swapped in for stock classes. | Full schedule control. | Slow Lua tasks; re-implement a lot; breaks map I/O; hard to feel like HL2. |
+| C. NextBot | Fully custom bot on navmesh. | Total control (closest to *Contact*'s depth). | Rebuild animation, combat, voice. Needs navmesh everywhere. Months before parity. |
+
+**Recommendation: A**, with the brain written against an abstract **actuator** interface (§8) so a B/C actuator can be added per class later without touching the mind. [Q1]
+
+---
+
+## 3. System overview
+
+```
+             ┌──────────────────────────── Server (Lua) ────────────────────────────┐
+ Engine      │                                                                     │
+ hooks  ───► │  Senses ──► Belief ──► Mind (per NPC) ──────────────► Actuator ─────┼──► Engine NPC
+ (damage,    │  (stimuli,  (contacts, appraise → affect → cope        (schedules,   │    (C++ does
+  bullets,   │   sight,     memory,   → candidates → arbitrate)        positions,    │     animation,
+  sounds,    │   sound)     morale)          ▲        ▲                conditions)   │     shooting,
+  deaths)    │                 ▲            │ role    │ orders                       │     pathing)
+             │                 │            │ bias    │                              │
+             │            Comms (squad & ──► Squad Director ◄── Tactical Map        │
+             │            inter-squad)      (posture, play,     (node graph, cover, │
+             │                              roles, morale)       danger map)        │
+             │                                                                     │
+             │  Scheduler / Budgets / LOD tiers — time-slices everything above      │
+             │  Timeline + reason codes — records everything above                 │
+             └─────────────────────────────────────────────────────────────────────┘
+                   │ net (admin + ConVar gated)
+                   ▼
+             Client: thought inspector / debug overlay
+```
+
+All gameplay logic is server-side.
+
+---
+
+## 4. Module layout
+
+Prefix `etai` (Enhanced Tactical AI). [GUESS, Q7]
+
+```
+lua/
+  autorun/server/etai_init.lua     -- load order, hook registration
+  autorun/client/etai_cl_init.lua  -- inspector only
+  etai/
+    core/        config.lua  scheduler.lua  budget.lua  lod.lua  registry.lua  rng.lua  util.lua
+    senses/      stimuli.lua  sight.lua  hearing.lua  nearmiss.lua
+    belief/      contacts.lua  memory.lua
+    mind/        temperament.lua  appraisal.lua  affect.lua  coping.lua
+                 candidates.lua  considerations.lua  arbitrate.lua
+                 actions/   (one file per action)
+    morale/      morale.lua  propagation.lua  breaking.lua
+    squad/       squad.lua  posture.lua  director.lua  comms.lua  orders.lua
+                 plays/     (one file per play)
+    world/       nodegraph.lua  cover.lua  danger.lua  routes.lua
+    actuator/    engine_npc.lua  profiles/ (combine_s, metropolice, citizen)
+    record/      reasons.lua  timeline.lua
+    debug/       sv_inspector.lua  cl_inspector.lua  perf.lua
+  etai_data/     temperaments/  classes/  plays/  barks/   (plain Lua tables, data not code)
+tests/           (pure-Lua unit tests run outside GMod with a shim)
+```
+
+Following *Contact*'s "everything is data, then doctrine, then code": temperament archetypes, class skill profiles, play definitions and bark tables are data files.
+
+---
+
+## 5. Senses and belief
+
+### 5.1 Stimuli [LAMBS danger events, CONTACT §3 Stimulus]
+
+| Stimulus | Hook | Notes |
+|---|---|---|
+| `Hit` | `EntityTakeDamage` | attacker, direction, damage |
+| `Crack` (near miss) | `EntityFireBullets` | closest point of bullet ray to managed NPCs within ~512u [GUESS]; spatial hash first |
+| `Heard` (gunshot, explosion, footstep, voice) | `EntityEmitSound`, explosions via damage type | position with uncertainty radius by loudness |
+| `NewContact` / `LostContact` | sight system (§5.2) | |
+| `MateHit` / `MateDown` | `EntityTakeDamage`, `OnNPCKilled` | witnessed only if within sight/earshot |
+| `Kill` | `OnNPCKilled` | elation, confidence |
+| `OrderReceived` | squad comms | |
+| `CantFire` | engine `COND_WEAPON_BLOCKED_BY_FRIEND` / `COND_NO_PRIMARY_AMMO` [VERIFY] | reposition / reload candidates |
+| `Silence` | timer | no contact for N s → search/relax |
+
+### 5.2 Detection and contacts [CONTACT §8.2, ARMA knowsAbout]
+
+Sight is **accumulative**, not instant. Per (observer, target) a `charge` 0..1000 rises with each LOS sample scaled by range, target stance/movement, light [GUESS on how cheaply we can read light], peripheral angle, and the observer's `spot` skill; it decays without LOS. Crossing `NOTICE` creates a contact. This is what lets players sneak, and what makes "I heard something over there" behave differently from "I see him".
+
+```lua
+contact = { ent, pos, vel, lastSeen, confidence, threat, source = "sight"|"sound"|"radio"|"hit" }
+```
+
+- Confidence decays with age; under a threshold the contact becomes a **search area**, not a target.
+- Contacts are pruned by a bounded ring per NPC (e.g. 8). [GUESS]
+- We push belief into the engine (`UpdateEnemyMemory`, `SetEnemy`) so stock aiming agrees with us; we **don't** read the engine's omniscient enemy position back as truth.
+
+### 5.3 Suppression [CONTACT §4 suppression, ARMA]
+
+Per-NPC 0..1000, separate from affect. Rises on `Crack` (closer = more), `Hit`, nearby explosions; decays over ~3 s [GUESS]. Feeds fear directly, lowers aim via weapon proficiency, raises cover/hunker candidates. This makes suppressing fire a real player tool.
+
+### 5.4 Comms [CONTACT §8.5, ARMA, VCOM]
+
+- **Squad shout/radio:** contacts are shared to squadmates with a latency (0.5–1.5 s [GUESS]) and a confidence penalty. Combine use radio (no range limit within squad, sells with radio-static barks); rebels/metrocops shout (range-limited, needs earshot). [GUESS on faction split]
+- **Inter-squad:** squads within a radius share high-confidence contacts and can send support requests (§7.5).
+- A dead or broken squad leader degrades comms quality until a new leader is elected.
+
+---
+
+## 6. Agent mind [CONTACT MIND-MODEL, slimmed for Lua]
+
+```
+perceive ──► appraise ──► affect ──► cope ──► candidates ──► arbitrate ──► act (actuator)
+   ▲                                                                         │
+   └─────────────── consequences, memory, morale ◄───────────────────────────┘
+```
+
+### 6.1 Temperament
+
+Six traits 0..1000, seeded at spawn from a faction/class archetype plus jitter: **boldness, composure, discipline, caution, sociability, aggression**. Temperament sets affect time constants, consideration weights and which coping styles are available; it never hard-codes a choice. Example archetypes [GUESS]: Combine Overwatch (high discipline/composure), Metrocop (high aggression, low composure), Rebel (high variance), Refugee citizen (low boldness).
+
+### 6.2 Appraisal and affect
+
+Slimmed from *Contact*'s six to **four** values for v1: `fear`, `anger`, `focus`, `stress` (elation/despair folded into morale). [GUESS; Q10] Each moves toward an appraisal target with a composure-shaped time constant. Appraisal turns stimuli into affect deltas scaled by temperament, cover quality, isolation and leader state.
+
+### 6.3 Coping styles
+
+| Style | When | Effect |
+|---|---|---|
+| Steady | fear low, composure high | normal weights |
+| Brace | in cover, discipline high | resist fear, better aim, slower moves |
+| Vent | fear high, aggression high | blind fire volume ↑, accuracy ↓ |
+| Freeze / Hunker | fear very high, boldness low | stays in cover, only fires back occasionally |
+| Withdraw | fear high, cover behind | fall back, defend |
+| Bold | fear low, morale high | pursue, assault, expose |
+
+Style changes on thresholds with hysteresis, only at decision points. Each style is a weight profile + a proficiency multiplier.
+
+### 6.4 Candidates (v1 action set)
+
+| Action | Engine mapping (actuator) | Notes |
+|---|---|---|
+| `engage` | let engine run its attack schedules | default; stock AI is decent at shooting |
+| `seek_cover(point)` | `SetLastPosition` + `SCHED_FORCED_GO_RUN`, arrive crouched | fallback `SCHED_TAKE_COVER_FROM_ENEMY` |
+| `peek_fire(point)` | step to paired fire position, shoot N s, return | |
+| `suppress(area)` | target a hidden `npc_bullseye` at the last-known position as enemy [VERIFY] | hardest one |
+| `bound(point)` | move to next cover toward threat | bounding overwatch |
+| `flank(route)` | move along waypoint nodes off the threat's view | |
+| `fall_back(point)` | cover further from threat | |
+| `reload` | `SCHED_RELOAD`, only in cover or no LOS | stock reloads in the open |
+| `throw(grenade, target)` | `SCHED_RANGE_ATTACK2` (Combine) | flush hidden / static targets |
+| `search(area)` | move to search area, investigate | |
+| `regroup` / `rally` | move to leader / anchor | rally only by a leader above pinned |
+| `call_out(contact)` | bark + share contact | cheap, very visible |
+| `hunker` | crouch in place, minimal firing | coping branch, not a toggle [CONTACT D-023] |
+| `flee(bearing)` / `surrender` | run from threat / drop weapon (rebels/citizens only?) [Q11] | broken / routed |
+
+Candidates come from four sources [CONTACT §6]: squad orders/role, doctrine (class profile), belief, affect/coping.
+
+### 6.5 Considerations and arbitration [CONTACT §7–8]
+
+```
+utility(c) = Σ considerations(c)            -- each bounded, each returns (value, reasonCode)
+           + order/role bonus                -- from squad play (§7.2), large if order-pinned
+           + temperament bias + coping bias
+           + hysteresis bonus if c is the current action
+switch only if best > current + INTERRUPT_MARGIN, or current finished / failed / unavailable
+```
+
+- *Contact* sums integer considerations; we keep **sum, not product**, which avoids the compensation-factor problem of multiplicative utility and matches Gabe's existing model.
+- Consideration families: threat proximity, cover quality, ammo, range band, target state, mate state, order fit, affect fit, suppression, capacity (health).
+- **Decision budget:** 2–10 arbitrations/s by role and LOD tier, staggered by entity index hash. Event stimuli (hit, new contact, order) can request an early re-think.
+- Every arbitration keeps the full candidate set with consideration values for the inspector (ring buffer, debug-only to save memory).
+- No viable candidate → `hunker` or `engage` with a reason, never an error.
+
+---
+
+## 7. Squads
+
+### 7.1 Squad state: posture and rules of engagement [ARMA behaviour + combat modes]
+
+| Posture | Meaning | Effect |
+|---|---|---|
+| `SAFE` | no threat known | stock idle/patrol, LOD Idle |
+| `AWARE` | heard something / low-confidence contact | weapons up, slower moves, search plays |
+| `COMBAT` | confirmed contact | full mind, cover-to-cover movement |
+| `STEALTH` | ambush / hunting | no barks, crouch-move, hold fire until trigger [Q9] |
+
+ROE per squad: `hold_fire`, `return_fire`, `fire_at_will`. Posture transitions are event driven with hysteresis (e.g. COMBAT → AWARE after 20 s silence [GUESS]).
+
+### 7.2 Squad Director and plays [LAMBS/VCOM group tactics]
+
+Runs at 1–2 Hz per squad in COMBAT. Scores **plays** from squad belief and morale, assigns **roles**. Roles add an order/role bonus to members' candidates; they don't override the individual mind (a pinned flanker still hunkers).
+
+| Play | Roles | When |
+|---|---|---|
+| `hold_and_engage` | shooters | good positions, even fight |
+| `suppress_and_flank` | 1–2 flankers, rest suppressors | entrenched single threat, squad ≥ 3 |
+| `bounding_overwatch` | movers / covers alternate | close distance |
+| `assault` | assaulters + support | enemy pinned or weakened, morale high |
+| `fallback` | rear guard + retreaters | morale low, losses |
+| `regroup` | rally on leader / anchor | scattered |
+| `search_and_clear` | pairs | lost contact, recent last-known pos |
+| `ambush` | hidden shooters, one trigger | enemy approaching unaware (STEALTH) |
+| `garrison` | occupy cover points around a building/area | defend, no contact |
+
+Plays are data: preconditions, role slots, success/abort conditions, timeout.
+
+### 7.3 Orders (lite chain of command) [CONTACT §10, D-025]
+
+v1 keeps *Contact*'s shape but only one hop (leader → member):
+- Orders carry latency (leader must bark/radio) and can be **lost** if the member can't hear (shouting factions) or the leader is down.
+- Compliance at the member's next decision from discipline, morale band and fit: execute, delay, or refuse with a reason. Combine almost always comply; rebels sometimes don't. [GUESS]
+- Multi-hop platoon chains are deferred.
+
+### 7.4 Morale and breaking [CONTACT §9–10, ARMA courage]
+
+Per NPC: `current, cohesion, confidence, pressure`, 0..1000. Bands: **steady ≥700, shaken 500, suppressed 300, pinned 150, broken 1, routed 0**, with hysteresis.
+Inputs: witnessed mate casualty (scaled by bond, bonds = same squad v1), leader down, sustained suppression, low health, isolation (no mate within ~400u [GUESS]), leader steady in sight (+), kill (+), repelled assault (+).
+Propagation to squadmates in earshot scaled by proximity and receiver composure; leader ×2.
+Broken → freeze / hunker / flee to cover / flee / surrender. Rally by a leader above pinned within ~300u [GUESS]. Combine break rarely (composure/discipline archetype); they're still subject to the same rules.
+
+### 7.5 Inter-squad support [VCOM]
+
+A squad in trouble (pinned, losses) can broadcast a support request; idle/AWARE squads within radius with enough morale may respond by moving to an overwatch or flank position. Capped (max 1–2 responders) to avoid map-wide dogpiles. [GUESS]
+
+### 7.6 Barks [F.E.A.R.]
+
+Role changes, contacts, reloading, man down, flanking, grenade, fallback trigger lines via HL2 sentences/sounds (Combine radio, citizen shouts, metrocop chatter), rate-limited per squad. Barks are also how orders "travel" (§7.3), so they're mechanics, not just flavour.
+
+---
+
+## 8. Actuator
+
+### 8.1 Interface
+
+```lua
+Actuator:MoveTo(npc, pos, style)        -- style: run|walk|crouch, arrive stance
+Actuator:Engage(npc, target)
+Actuator:SuppressArea(npc, pos, dur)
+Actuator:Reload(npc)  Actuator:Throw(npc, pos)  Actuator:Hunker(npc)  Actuator:Bark(npc, line)
+Actuator:Status(npc) -> running | done | failed | overridden
+```
+
+### 8.2 Engine NPC actuator, order re-assertion
+
+Each actuator tick: if `IsCurrentSchedule(expected)` is false and our action still wins, re-issue (≤ once per 0.5 s), **unless** the engine switched to something we let through (pain, flinch, melee, death, scripted). After 3 overrides in a row the action is marked `failed` with a reason, and the mind re-arbitrates. [VERIFY frequency in-engine]
+
+---
+
+## 9. Class profiles [ARMA skills]
+
+Data per class/faction:
+
+```lua
+profile = {
+  archetype = "combine_overwatch",          -- temperament distribution
+  skills = { aimAccuracy=0.6, aimSpeed=0.6, spot=0.7, courage=0.8, commanding=0.8, reload=0.7 },
+  comms  = "radio",                          -- or "shout"
+  actions = { throw=true, surrender=false }, -- doctrine: which candidates exist
+  barks  = "combine",
+}
+```
+
+Skills feed considerations and the actuator (proficiency), and a global `etai_difficulty` scales them.
+
+---
+
+## 10. Tactical map: node graph, cover, routes, danger
+
+### 10.1 Positions
+
+Engine NPCs path on the **AI node graph** (`maps/graphs/<map>.ain`), not navmesh. Lua has no API for it, but the file can be read (`file.Read(..., "GAME")`) and parsed, as several addons do. [VERIFY format version]
+- Primary: parse node graph; every position we order is snapped near a node.
+- Fallback: navmesh areas if present; else stock schedules only, warn once. [Q6]
+
+### 10.2 Cover points
+
+Generated lazily per map, cached to `data/etai/cover/<map>.json`, time-sliced via the scheduler. For each ground node: ring of traces at crouch (~36u) and stand (~64u) height → low / high cover, cover normal(s), paired **fire position** for `peek_fire`. *Contact*'s rule applies in spirit: cover quality depends on **angle to the threat**, not a flag [CONTACT §10.4].
+
+Runtime scoring: protection vs. believed threat(s) (trace from threat eye), path distance, range band for weapon, reservation by squadmates (with timeout), danger map penalty, squad cohesion.
+
+### 10.3 Flank routes
+
+A* on the node graph with edge cost inflated where visible from the believed threat position (cached visibility samples). Goal: node with LOS to the threat ≥60° off the squad's main line of fire [GUESS]. Executed as successive `MoveTo` waypoints.
+
+### 10.4 Danger map
+
+Per-node scalar: deaths, grenade impacts, sustained fire lanes; decays over ~25 s [GUESS]. Feeds cover and route cost. *Contact*'s "place memory" in a cheap form.
+
+---
+
+## 11. Performance: budgets, scheduler, LOD [CONTACT SIMULATION-LOD]
+
+GMod Lua runs on the server main thread; at 66 tick a whole tick is ~15 ms for everything.
+
+### 11.1 Targets [GUESS, Q3]
+
+| Item | Target |
+|---|---|
+| ETAI cost per tick, average | **≤ 1.0 ms** (`etai_budget_ms`) |
+| Worst-case spike | ≤ 3 ms |
+| Active (Full tier) combatants | 30 |
+| Traces per tick, all ETAI | ≤ 40 |
+| One arbitration | ≤ 0.05 ms |
+
+### 11.2 Budgets and deferral
+
+One central scheduler; no module owns its own Think. Per-subsystem budgets `{ senses, mind, squad, world, actuator }` consumed in a fixed order each tick; exhaustion defers the lowest-priority pending work to the next tick, never drops it. Over budget for N seconds → automatic LOD tightening + console warning. `etai_perf 1` shows ms per subsystem and deferral counts (*Contact*'s `ce budget report`).
+
+### 11.3 Fidelity tiers
+
+| Tier | When | Cadence |
+|---|---|---|
+| **Full** | has a live contact, was hit / cracked recently, firing, or a squad leader in COMBAT | mind 4–10 Hz, senses every 2–3 ticks |
+| **Near** | squad in COMBAT/AWARE but no contact of its own, or within ~1500u of a player | mind 1–2 Hz, senses 2 Hz |
+| **Idle** | SAFE, far from players | mind 0.2 Hz, senses 0.5 Hz; stock AI drives |
+| **Dormant** | very far / no players near | unmanaged; stock AI only |
+
+Promotion is **immediate** on any stimulus; demotion needs ~2 s without one. [CONTACT §3] Never demote below Full with a live contact or incoming fire.
+
+### 11.4 Lua hygiene
+
+Localise globals, reuse tables in hot loops, spatial hash instead of `ents.FindInSphere` per NPC, cache traces per (pair, 0.25 s), cover protection per (cover point, threat cell), no string building in hot paths.
+
+---
+
+## 12. Observability [CONTACT OBSERVABILITY, D-015]
+
+- **Reason codes:** closed table; each code has a sentence template ("took cover: suppression {s}, cover quality {q}").
+- **Timeline:** bounded ring (e.g. 2000 entries) of contact, decision, morale shift, order, bark, casualty, break, rally.
+- **Thought inspector** (`etai_inspect` while looking at an NPC, admin only): belief (seen vs remembered, age, confidence), affect, coping style, morale band and inputs, temperament, role and play, last candidate set with every consideration, current action and reason. Full numbers when `etai_debug 2`, bands at `1` [CONTACT D-030].
+- **World overlay:** cover points, reservations, flank routes, danger map, contacts.
+- **Seeded debug:** `etai_seed` fixes personality rolls and tie-breaks for repro.
+
+---
+
+## 13. Integration and compatibility
+
+- Opt-in per class via profiles (v1: `npc_combine_s`, `npc_metropolice`, `npc_citizen`). [Q2]
+- **Hands-off**: scripted sequences, `NPC_STATE_SCRIPT`, player follower squads, dying NPCs, other NPC bases, or anything a hook `ETAI_ShouldManage(npc)` returns false for.
+- Mixed fights: managed NPCs fight unmanaged NPCs and players normally.
+- ConVars: `etai_enable`, `etai_classes`, `etai_budget_ms`, `etai_difficulty`, `etai_debug`, `etai_perf`, `etai_seed`.
+- Public hooks: `ETAI_ShouldManage`, `ETAI_PlayChosen`, `ETAI_ActionChosen`, `ETAI_MoraleBand`.
+
+## 14. Testing
+
+- **Pure-Lua unit tests** (curves, considerations, arbitration hysteresis, morale bands, contact decay, cover scoring with mocked traces) run outside GMod with a shim; CI on GitHub Actions. [GUESS that you want CI]
+- **Acceptance scenarios** borrowed from *Contact*'s style: e.g. "two NPCs with the same belief and different temperament choose differently and the inspector shows the temperament term"; "a casualty chain breaks at least a third of rebel squads in seeded fights"; "hysteresis prevents more than one switch per MIN_DWELL unless interrupted".
+- **In-game scenario spawner**: repeatable fights on `gm_construct`, `gm_flatgrass`, and an HL2 map with a rich node graph.
+- **Perf soak**: 40 NPCs, 5 minutes, report ETAI ms/tick.
+
+---
+
+## 15. Open questions
+
+Answer by number; "defaults" proceeds with all defaults.
+
+| # | Question | Default |
+|---|---|---|
+| Q1 | Puppeteer stock NPCs (A), replacement SNPCs (B), or NextBots (C)? | **A**, with actuator interface for B later |
+| Q2 | Which NPC classes in v1? | Combine soldiers, Metrocops, Rebels/Citizens |
+| Q3 | Singleplayer sandbox, MP servers, or both? How many smart NPCs at once? | Both; 30 Full-tier within 1 ms/tick |
+| Q4 | Utility arbitration (*Contact*-style) + squad plays OK, or do you want behaviour trees somewhere? | Utility + plays |
+| Q5 | VJ Base / DrGBase NPCs: skip or support later? | Skip v1 |
+| Q6 | OK to require a node graph and fall back to stock AI without one? | Yes |
+| Q7 | Addon name / prefix `etai`? Workshop release? | `etai`; Workshop after v1 |
+| Q8 | Must it not break HL2 campaign maps, or sandbox only? | Must not break campaigns |
+| Q9 | Difficulty philosophy: "smarter but fair" (telegraphed via barks) or "brutal"? | Smarter but fair + difficulty ConVar |
+| Q10 | Four affect values (fear, anger, focus, stress) enough for v1, or the full *Contact* six? | Four |
+| Q11 | Can NPCs surrender (rebels/citizens/metrocops)? What does a surrendered NPC do? | Rebels/citizens only; drop weapon, hands up, stop fighting; Combine never |
+| Q12 | How much of *Contact* should be shared code vs. inspiration only? (Contact is Rust; this is Lua.) | Inspiration only; port the model, not the code |
+
+## 16. Glossary
+
+- **Schedule / task / condition** — Source AI building blocks; schedules are task lists, conditions interrupt them.
+- **Node graph** — `info_node` network compiled to `.ain` that engine NPCs path on.
+- **Belief** — what one NPC thinks is true: contacts with age and confidence.
+- **Contact** — a believed enemy position with age, confidence and source.
+- **Candidate** — a possible action with parameters, scored by considerations.
+- **Coping style** — an affect-driven weight profile (steady, brace, vent, freeze, withdraw, bold).
+- **Play** — a squad-level tactic with role slots.
+- **Posture** — squad awareness mode (SAFE, AWARE, COMBAT, STEALTH).
+- **Actuator** — layer that turns decisions into engine NPC commands.
+- **Tier** — LOD fidelity level (Full, Near, Idle, Dormant).

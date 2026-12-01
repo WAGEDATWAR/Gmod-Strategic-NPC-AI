@@ -39,8 +39,15 @@ Staged milestones from design to release. Each milestone has acceptance checks; 
 ## M7 — Release
 - Workshop packaging, settings menu, docs, compatibility notes.
 
+## M8 — Strategic layer: influence map and army director
+- Per-side influence painted onto node samples as NPCs move, linear strength scale, linear staleness decay to a visible floor, strength-based clearing of opposing influence.
+- Conflict heat (intensity) and contested duration per sample.
+- Client overlay: brightest colour at max strength, muted and translucent at the floor.
+- One army director per side reading influence, heat and squad reports; issues intents (reinforce, hold, probe, retake, withdraw) down a multi-hop chain.
+- **Exit:** on a large map, two sides' influence fronts are visible and move with the fighting; a director reinforces the hottest contested sector with an available squad.
+
+
 ## Later (candidates, ordered by `DEFERRALS.md`)
-- Multi-hop chain of command / platoon layer.
 - More NPC classes (hunters, zombines?), VJ Base/DrGBase adapters.
 - Replacement-SNPC or NextBot actuator for tactics the engine can't express (leaning, true area suppression).
 - Optional wound/physiology module inspired by *Contact*.

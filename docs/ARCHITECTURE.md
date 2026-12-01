@@ -148,7 +148,8 @@ lua/
     morale/      morale.lua  propagation.lua  breaking.lua
     squad/       squad.lua  posture.lua  director.lua  comms.lua  orders.lua
                  plays/     (one file per play)
-    world/       nodegraph.lua  cover.lua  danger.lua  routes.lua
+    world/       nodegraph.lua  layers.lua  cover.lua  danger.lua  routes.lua
+    strategy/    influence.lua  director.lua   (later, §10A)
     actuator/    engine_npc.lua  profiles/ (combine_s, metropolice, citizen)
     record/      reasons.lua  timeline.lua
     debug/       sv_inspector.lua  cl_inspector.lua  perf.lua
@@ -304,7 +305,7 @@ Plays are data: preconditions, role slots, success/abort conditions, timeout.
 v1 keeps *Contact*'s shape but only one hop (leader → member):
 - Orders carry latency (leader must bark/radio) and can be **lost** if the member can't hear (shouting factions) or the leader is down.
 - Compliance at the member's next decision from discipline, morale band and fit: execute, delay, or refuse with a reason. Combine almost always comply; rebels sometimes don't. [GUESS]
-- Multi-hop platoon chains are deferred.
+- Multi-hop chains (army director → squad → member) arrive with the strategic layer (§10A.3). v1 orders must accept an external intent source.
 
 ### 7.4 Morale and breaking [CONTACT §9–10, ARMA courage]
 
@@ -379,7 +380,49 @@ A* on the node graph with edge cost inflated where visible from the believed thr
 
 ### 10.4 Danger map
 
-Per-node scalar: deaths, grenade impacts, sustained fire lanes; decays over ~25 s [GUESS]. Feeds cover and route cost. *Contact*'s "place memory" in a cheap form.
+Per-node scalar: deaths, grenade impacts, sustained fire lanes; decays over ~25 s [GUESS]. Feeds cover and route cost. *Contact*'s "place memory" in a cheap form. Built as a generic per-sample layer so the influence map (§10A) reuses it.
+
+---
+
+## 10A. Strategic layer: influence map and army director *(later, M8; requested by Gabe 2026-12-01)*
+
+Not built in v1, but every layer below leaves room for it (§10A.5).
+
+### 10A.1 Influence map
+
+Each side **paints influence** onto the mod's representation of the map wherever its NPCs are, freely, as they move: no tiles in the rule, in the spirit of *Contact*'s D-003.
+
+- **Representation.** Influence lives on **samples**: the node-graph ground nodes (§10.1), which already follow the playable space, densified with extra samples in large open areas. Each NPC splats influence onto samples within a radius (falloff by distance, blocked by walls via the node links rather than traces, to stay cheap). [GUESS on node samples vs. a fine hidden grid, Q13]
+- **Value.** Per sample, per side: `strength` on a **linear scale** `0..MAX`. An NPC standing there pushes strength toward `MAX`; armed, healthy, steady NPCs paint more than broken or wounded ones. [GUESS on weights]
+- **Staleness.** When nobody refreshes a sample, its strength **decays linearly** toward a floor just above 0, so "we held this a while ago" stays visible, dimmer, until another side clears it. Staleness is the honest signal: it's how old the information is, not a fake certainty. [GUESS on decay rate; whether it ever drops to exactly 0, Q14]
+- **Clearing.** When a side's influence reaches a sample held by an opposing side, they **contest** it. Each update, each side's strength there is reduced by the other's strength × a clearing rate, so fresh, strong influence clears weak, stale influence fast, and two equal fresh forces grind. [GUESS on the formula]
+- **Conflict heat.** Each sample also tracks `heat` (how much clearing / combat happened there recently, i.e. **intensity**) and `contestedFor` (seconds it has been contested, i.e. **duration**). Combat stimuli (cracks, hits, deaths) add heat directly. This is "where the fighting actually is and how long and hard".
+
+### 10A.2 Visualisation
+
+- Client overlay (admin / ConVar gated, plus an optional player-facing "command map" later): a top-down map built from node positions, each side a colour. **Brightest colour = MAX strength**, fading linearly to **muted and translucent** at the floor. Heat shown as a separate hatch or pulse layer.
+- Optionally projected into the world as ground decals near the viewer.
+- Sent as compressed deltas at ~1 Hz, only to clients who opted in. [GUESS]
+
+### 10A.3 Army director (one per active side)
+
+The top of the chain *Contact* describes (§10, D-025): **army director → squad leaders → members**.
+- Runs at ~0.2 Hz. Reads only **its own side's knowledge**: its influence, heat, and squad reports (contacts, casualties, morale band). It does not read the enemy's influence directly; it infers it from contacts, keeping the "belief, not truth" pillar. [GUESS, Q15]
+- Issues **intents** to squads: *reinforce* a hot area, *hold* a sector, *probe* stale or unknown ground, *retake* lost ground, *withdraw* a broken squad, *consolidate*.
+- Scores intents with the same utility machinery as plays; respects squad morale (won't send a pinned squad to reinforce).
+- Orders travel down the chain with latency and can be delayed or refused, exactly as squad orders do (§7.3).
+
+### 10A.4 Cost
+
+Samples × sides update in the scheduler's `strategy` budget slot, time-sliced (e.g. 1/10 of samples per tick). Splats are batched per NPC per second, not per tick.
+
+### 10A.5 Room left now (v1 obligations)
+
+- `world/` keeps node samples addressable by id so per-sample layers can be added (danger map §10.4 is the same shape: build it as a generic **sample layer** that influence reuses).
+- Squad orders (§7.3) accept an external `intent` source, not just the squad leader.
+- Squads publish a **report** (position, strength, morale band, contacts) each director tick.
+- The scheduler has a reserved `strategy` budget slot (0 ms in v1).
+- Factions are explicit (`side` per NPC), not inferred from class each time.
 
 ---
 
@@ -399,7 +442,7 @@ GMod Lua runs on the server main thread; at 66 tick a whole tick is ~15 ms for e
 
 ### 11.2 Budgets and deferral
 
-One central scheduler; no module owns its own Think. Per-subsystem budgets `{ senses, mind, squad, world, actuator }` consumed in a fixed order each tick; exhaustion defers the lowest-priority pending work to the next tick, never drops it. Over budget for N seconds → automatic LOD tightening + console warning. `etai_perf 1` shows ms per subsystem and deferral counts (*Contact*'s `ce budget report`).
+One central scheduler; no module owns its own Think. Per-subsystem budgets `{ senses, mind, squad, world, actuator, strategy }` (`strategy` reserved at 0 ms until §10A) consumed in a fixed order each tick; exhaustion defers the lowest-priority pending work to the next tick, never drops it. Over budget for N seconds → automatic LOD tightening + console warning. `etai_perf 1` shows ms per subsystem and deferral counts (*Contact*'s `ce budget report`).
 
 ### 11.3 Fidelity tiers
 
@@ -463,6 +506,9 @@ Answer by number; "defaults" proceeds with all defaults.
 | Q10 | Four affect values (fear, anger, focus, stress) enough for v1, or the full *Contact* six? | Four |
 | Q11 | Can NPCs surrender (rebels/citizens/metrocops)? What does a surrendered NPC do? | Rebels/citizens only; drop weapon, hands up, stop fighting; Combine never |
 | Q12 | How much of *Contact* should be shared code vs. inspiration only? (Contact is Rust; this is Lua.) | Inspiration only; port the model, not the code |
+| Q13 | Influence map: paint onto node-graph samples (follows map geometry) or a fine hidden grid? | Node samples |
+| Q14 | Does stale influence ever decay to exactly 0, or hold at the floor forever until cleared? | Holds at the floor until cleared |
+| Q15 | Should an army director see enemy influence directly, or only infer it from its own contacts? | Infer only (belief, not truth) |
 
 ## 16. Glossary
 
@@ -475,4 +521,7 @@ Answer by number; "defaults" proceeds with all defaults.
 - **Play** — a squad-level tactic with role slots.
 - **Posture** — squad awareness mode (SAFE, AWARE, COMBAT, STEALTH).
 - **Actuator** — layer that turns decisions into engine NPC commands.
+- **Influence** — a side's presence strength on a map sample; decays linearly with staleness, cleared by opposing influence.
+- **Heat** — recent combat intensity on a sample; with contested duration it marks where conflict is.
+- **Army director** — one per side; reads influence and reports, issues intents to squads.
 - **Tier** — LOD fidelity level (Full, Near, Idle, Dormant).

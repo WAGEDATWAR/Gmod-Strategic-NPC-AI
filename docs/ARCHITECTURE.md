@@ -434,7 +434,7 @@ Samples × sides update in the scheduler's `strategy` budget slot, time-sliced (
 
 GMod Lua runs on the server main thread; at 66 tick a whole tick is ~15 ms for everything.
 
-### 11.1 Targets [GUESS, Q3]
+### 11.1 Targets [D-010: starting point, user-configurable]
 
 | Item | Target |
 |---|---|
